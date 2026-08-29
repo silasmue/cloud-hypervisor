@@ -83,6 +83,8 @@ pub enum Error {
     VhostUserGetFeatures(#[source] VhostError),
     #[error("Get queue max number failed")]
     VhostUserGetQueueMaxNum(#[source] VhostError),
+    #[error("Get shared memory config failed")]
+    VhostUserGetShmemConfig(#[source] VhostError),
     #[error("Get protocol features failed")]
     VhostUserGetProtocolFeatures(#[source] VhostError),
     #[error("Get vring base failed")]
@@ -226,6 +228,7 @@ impl Error {
             | Error::VhostUserOpen(e)
             | Error::VhostUserGetFeatures(e)
             | Error::VhostUserGetQueueMaxNum(e)
+            | Error::VhostUserGetShmemConfig(e)
             | Error::VhostUserGetProtocolFeatures(e)
             | Error::VhostUserGetVringBase(e)
             | Error::VhostUserSetOwner(e)

@@ -1119,6 +1119,13 @@ impl PciDevice for VirtioPciDevice {
                 })?;
 
                 for (idx, shm) in shm_list.region_list.iter().enumerate() {
+                    // Empty regions exist only to give the following ones the
+                    // shmid the guest expects (the id IS the index). They need
+                    // no capability -- and PCI capability space is tight
+                    // enough that an unused 22-byte entry can overflow it.
+                    if shm.len == 0 {
+                        continue;
+                    }
                     let shm_cap = VirtioPciCap64::new(
                         PciCapabilityType::SharedMemory,
                         VIRTIO_SHM_BAR_INDEX as u8,

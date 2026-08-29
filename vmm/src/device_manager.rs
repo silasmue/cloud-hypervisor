@@ -77,8 +77,8 @@ use hypervisor::arch::aarch64::regs::AARCH64_PMU_IRQ;
 #[cfg(feature = "kvm")]
 use iommufd_ioctls::IommuFd;
 use libc::{
-    MAP_NORESERVE, MAP_PRIVATE, MAP_SHARED, O_TMPFILE, PROT_READ, PROT_WRITE, TCSANOW, tcsetattr,
-    termios,
+    MAP_ANONYMOUS, MAP_NORESERVE, MAP_PRIVATE, MAP_SHARED, O_TMPFILE, PROT_NONE, PROT_READ,
+    PROT_WRITE, TCSANOW, tcsetattr, termios,
 };
 use log::{debug, error, info, warn};
 use net_util::MacAddr;
@@ -100,7 +100,8 @@ use virtio_devices::transport::{VirtioPciDevice, VirtioPciDeviceActivator, Virti
 use virtio_devices::vhost_user::VhostUserConfig;
 use virtio_devices::{
     AccessPlatformMapping, Block, Endpoint, IommuMapping, VdpaDmaMapping, VirtioMemMappingSource,
-    balloon, mem, net, transport, vdpa, vhost_user, vsock,
+    VirtioSharedMemory, VirtioSharedMemoryList, balloon, mem, net, transport, vdpa, vhost_user,
+    vsock,
 };
 use vm_allocator::{AddressAllocator, InterruptAllocError, SystemAllocator};
 use vm_device::dma_mapping::ExternalDmaMapping;
@@ -454,6 +455,10 @@ pub enum DeviceManagerError {
     /// Failed to create a new MmapRegion instance.
     #[error("Failed to create a new MmapRegion instance")]
     NewMmapRegion(#[source] mmap::MmapRegionError),
+
+    /// Failed to allocate the shared memory window of a generic vhost-user device.
+    #[error("Failed to allocate generic vhost-user shared memory window")]
+    GenericVhostUserShmemAllocation,
 
     /// Failed to clone a File.
     #[error("Failed to clone a File")]
@@ -3189,23 +3194,98 @@ impl DeviceManager {
         let mut node = device_node!(id);
 
         if let Some(generic_vhost_user_socket) = generic_vhost_user_cfg.socket.to_str() {
-            let generic_vhost_user_device = Arc::new(Mutex::new(
-                vhost_user::GenericVhostUser::new(
-                    id.clone(),
-                    generic_vhost_user_socket,
-                    generic_vhost_user_cfg.queue_sizes.clone(),
-                    generic_vhost_user_cfg.device_type,
+            let mut generic_vhost_user_dev = vhost_user::GenericVhostUser::new(
+                id.clone(),
+                generic_vhost_user_socket,
+                generic_vhost_user_cfg.queue_sizes.clone(),
+                generic_vhost_user_cfg.device_type,
+                None,
+                self.seccomp_action.clone(),
+                self.exit_evt
+                    .try_clone()
+                    .map_err(DeviceManagerError::EventFd)?,
+                self.force_access_platform,
+                state_from_id(snapshot, id.as_str())
+                    .map_err(DeviceManagerError::RestoreGetState)?,
+            )
+            .map_err(DeviceManagerError::CreateGenericVhostUser)?;
+
+            // If the backend negotiated SHARED MEMORY and asked for regions,
+            // allocate one host window covering all of them and hand it over.
+            // The guest reaches it through a dedicated PCI BAR; the backend
+            // fills it later with SHMEM_MAP backend requests.
+            let shmem_sizes = generic_vhost_user_dev.shmem_sizes().to_vec();
+            if !shmem_sizes.is_empty() {
+                // Regions sit back to back in one window. The BAR size must be
+                // a power of two (pci/src/configuration.rs), so round up.
+                let total: u64 = shmem_sizes.iter().sum();
+                let window = total.next_power_of_two();
+
+                let base = self.pci_segments
+                    [generic_vhost_user_cfg.pci_common.pci_segment as usize]
+                    .mem64_allocator
+                    .lock()
+                    .unwrap()
+                    .allocate(None, window as GuestUsize, Some(window))
+                    .ok_or(DeviceManagerError::GenericVhostUserShmemAllocation)?
+                    .raw_value();
+
+                node.resources
+                    .push(Resource::MmioAddressRange { base, size: window });
+
+                // PROT_NONE placeholder: nothing is mapped until the backend
+                // asks for it, and a guest touching unmapped window space
+                // should fault rather than read someone else's memory.
+                let mmap_region = MmapRegion::build(
                     None,
-                    self.seccomp_action.clone(),
-                    self.exit_evt
-                        .try_clone()
-                        .map_err(DeviceManagerError::EventFd)?,
-                    self.force_access_platform,
-                    state_from_id(snapshot, id.as_str())
-                        .map_err(DeviceManagerError::RestoreGetState)?,
+                    window as usize,
+                    PROT_NONE,
+                    MAP_ANONYMOUS | MAP_PRIVATE | MAP_NORESERVE,
                 )
-                .map_err(DeviceManagerError::CreateGenericVhostUser)?,
-            ));
+                .map_err(DeviceManagerError::NewMmapRegion)?;
+
+                // SAFETY: the region was just allocated with this size, and it
+                // stays alive as long as the device holds the cache.
+                let mem_slot = unsafe {
+                    self.memory_manager
+                        .lock()
+                        .unwrap()
+                        .create_userspace_mapping(
+                            base,
+                            window as usize,
+                            mmap_region.as_ptr(),
+                            false,
+                            false,
+                            false,
+                            hypervisor::MemoryVisibility::Shared,
+                        )
+                        .map_err(DeviceManagerError::MemoryManager)?
+                };
+
+                let mut offset = 0u64;
+                let region_list = shmem_sizes
+                    .iter()
+                    .map(|len| {
+                        let r = VirtioSharedMemory { offset, len: *len };
+                        offset += len;
+                        r
+                    })
+                    .collect();
+
+                generic_vhost_user_dev.set_cache(VirtioSharedMemoryList {
+                    mem_slot,
+                    addr: GuestAddress(base),
+                    mapping: Arc::new(mmap_region),
+                    region_list,
+                });
+                info!(
+                    "generic vhost-user {id}: shared memory window {window:#x} at {base:#x} \
+                     for {} region(s)",
+                    shmem_sizes.len()
+                );
+            }
+
+            let generic_vhost_user_device = Arc::new(Mutex::new(generic_vhost_user_dev));
 
             // Update the device tree with the migratable device.
             node.migratable =

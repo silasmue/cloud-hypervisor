@@ -9,8 +9,11 @@ use std::{io, result};
 use event_monitor::event;
 use log::{error, info, warn};
 use seccompiler::SeccompAction;
+use std::os::fd::AsRawFd;
+
 use vhost::vhost_user::message::{
-    VhostUserConfigFlags, VhostUserProtocolFeatures, VhostUserVirtioFeatures,
+    VhostUserConfigFlags, VhostUserMMap, VhostUserMMapFlags, VhostUserProtocolFeatures,
+    VhostUserVirtioFeatures,
 };
 use vhost::vhost_user::{FrontendReqHandler, VhostUserFrontend, VhostUserFrontendReqHandler};
 use vm_device::UserspaceMapping;
@@ -24,14 +27,44 @@ use crate::device::ActivationContext;
 use crate::seccomp_filters::Thread;
 use crate::vhost_user::{VhostUserCommon, VhostUserState};
 use crate::{
-    ActivateResult, GuestRegionMmap, MmapRegion, VIRTIO_F_ACCESS_PLATFORM, VirtioCommon,
-    VirtioDevice, VirtioInterrupt, VirtioInterruptType, VirtioSharedMemoryList,
+    ActivateResult, GuestRegionMmap, VIRTIO_F_ACCESS_PLATFORM, VirtioCommon, VirtioDevice,
+    VirtioInterrupt, VirtioInterruptType, VirtioSharedMemoryList,
 };
 
 pub type State = VhostUserState<()>;
 
+/// The host-side window a backend may map into, as raw address and length.
+/// Only set when SHARED MEMORY was negotiated and the VMM allocated a window.
+#[derive(Copy, Clone)]
+struct ShmemWindow {
+    addr: u64,
+    len: u64,
+}
+
 struct BackendReqHandler {
     interrupt_cb: Arc<dyn VirtioInterrupt>,
+    shmem: Option<ShmemWindow>,
+}
+
+impl BackendReqHandler {
+    /// Bounds-check a backend request against the window. The backend is not
+    /// trusted: it may ask for an offset or length outside the window, which
+    /// would make us mmap over unrelated VMM memory.
+    fn window_target(&self, req: &VhostUserMMap) -> io::Result<u64> {
+        let w = self
+            .shmem
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+        let (offset, len) = (req.shm_offset, req.len);
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+        if len == 0 || end > w.len {
+            let wlen = w.len;
+            error!("shmem request {offset:#x}+{len:#x} outside window of {wlen:#x}");
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        Ok(w.addr + offset)
+    }
 }
 
 impl VhostUserFrontendReqHandler for BackendReqHandler {
@@ -44,6 +77,62 @@ impl VhostUserFrontendReqHandler for BackendReqHandler {
             })?;
         Ok(0)
     }
+
+    /// Map a backend-provided fd into the device's shared memory window, so
+    /// the guest can reach host memory through the device's PCI BAR.
+    fn shmem_map(&self, req: &VhostUserMMap, fd: &dyn AsRawFd) -> io::Result<u64> {
+        let target = self.window_target(req)?;
+        let prot = if req.flags & VhostUserMMapFlags::WRITABLE.bits() != 0 {
+            libc::PROT_READ | libc::PROT_WRITE
+        } else {
+            libc::PROT_READ
+        };
+        // SAFETY: `target`..`target + len` lies inside the window we allocated
+        // and still own (checked above), so MAP_FIXED replaces only our own
+        // PROT_NONE placeholder.
+        let addr = unsafe {
+            libc::mmap(
+                target as *mut libc::c_void,
+                req.len as usize,
+                prot,
+                libc::MAP_SHARED | libc::MAP_FIXED,
+                fd.as_raw_fd(),
+                req.fd_offset as libc::off_t,
+            )
+        };
+        if addr == libc::MAP_FAILED {
+            let e = io::Error::last_os_error();
+            let len = req.len;
+            error!("shmem_map at {target:#x} len {len:#x} failed: {e}");
+            return Err(e);
+        }
+        Ok(0)
+    }
+
+    /// Undo a mapping by laying an anonymous PROT_NONE region back over it.
+    /// Plain munmap would punch a hole in the window that a later map could
+    /// not fill with MAP_FIXED reliably.
+    fn shmem_unmap(&self, req: &VhostUserMMap) -> io::Result<u64> {
+        let target = self.window_target(req)?;
+        // SAFETY: same as above -- the range is inside our own window.
+        let addr = unsafe {
+            libc::mmap(
+                target as *mut libc::c_void,
+                req.len as usize,
+                libc::PROT_NONE,
+                libc::MAP_ANONYMOUS | libc::MAP_PRIVATE | libc::MAP_FIXED,
+                -1,
+                0,
+            )
+        };
+        if addr == libc::MAP_FAILED {
+            let e = io::Error::last_os_error();
+            let len = req.len;
+            error!("shmem_unmap at {target:#x} len {len:#x} failed: {e}");
+            return Err(e);
+        }
+        Ok(0)
+    }
 }
 
 pub struct GenericVhostUser {
@@ -51,7 +140,8 @@ pub struct GenericVhostUser {
     id: String,
     // Hold ownership of the memory that is allocated for the device
     // which will be automatically dropped when the device is dropped
-    cache: Option<(VirtioSharedMemoryList, MmapRegion)>,
+    cache: Option<VirtioSharedMemoryList>,
+    shmem_sizes: Vec<u64>,
     seccomp_action: SeccompAction,
     exit_evt: EventFd,
     access_platform_enabled: bool,
@@ -66,7 +156,7 @@ impl GenericVhostUser {
         path: &str,
         request_queue_sizes: Vec<u16>,
         device_type: u32,
-        cache: Option<(VirtioSharedMemoryList, MmapRegion)>,
+        cache: Option<VirtioSharedMemoryList>,
         seccomp_action: SeccompAction,
         exit_evt: EventFd,
         access_platform_enabled: bool,
@@ -84,6 +174,11 @@ impl GenericVhostUser {
             &exit_evt,
             |_| Ok(()),
         )?;
+
+        // Filled during negotiation when the backend asks for host-visible
+        // shared memory. Stays empty on the restore path: a restored device
+        // already has its window, re-negotiating it would fight the snapshot.
+        let mut shmem_sizes: Vec<u64> = Vec::new();
 
         let (
             avail_features,
@@ -117,9 +212,33 @@ impl GenericVhostUser {
                 | VhostUserProtocolFeatures::INFLIGHT_SHMFD
                 | VhostUserProtocolFeatures::LOG_SHMFD
                 | VhostUserProtocolFeatures::DEVICE_STATE
+                | VhostUserProtocolFeatures::SHMEM
                 | VhostUserProtocolFeatures::BACKEND_REQ;
 
-            let avail_features = super::DEFAULT_VIRTIO_FEATURES;
+            // DEFAULT_VIRTIO_FEATURES carries only transport bits (28..=38).
+            // Bits 0..=23 are DEVICE SPECIFIC (virtio 1.4 sec 6), and the
+            // generic device -- which is generic precisely because it does not
+            // interpret its device_type -- cannot enumerate them.
+            //
+            // It does not have to. Negotiation is `avail & backend`
+            // (vu_common_ctrl.rs::negotiate_features_vhost_user), so offering
+            // the whole device-specific range delegates the choice to the only
+            // party that knows what the bits mean: the backend. A bit the
+            // backend does not advertise is never acked.
+            //
+            // Without this a virtio-gpu backend reaches the guest stripped:
+            // measured, the guest kernel printed
+            //     [drm] features: -virgl -edid -resource_blob -host_visible
+            //     [drm] features: -context_init
+            //     [drm] number of cap sets: 0
+            // i.e. a 2D framebuffer and no path to virgl or Venus at all.
+            //
+            // Safe for virtio-nvrm by construction, not by hope: that backend
+            // advertises 28, 30 and 32 only (crates/vhost-user-nvrm/src/nvrm.rs
+            // ::features), so the added mask ANDs to zero and acked_features is
+            // bit-identical to before.
+            const VIRTIO_DEVICE_SPECIFIC_FEATURES: u64 = (1 << 24) - 1;
+            let avail_features = super::DEFAULT_VIRTIO_FEATURES | VIRTIO_DEVICE_SPECIFIC_FEATURES;
 
             let (acked_features, acked_protocol_features) =
                 vu.negotiate_features_vhost_user(avail_features, avail_protocol_features)?;
@@ -139,6 +258,21 @@ impl GenericVhostUser {
 since the backend only supports {backend_num_queues}\n",
                 );
                 return Err(Error::BadQueueNum);
+            }
+
+            // Ask the backend how much host-visible window it wants. The VMM
+            // allocates it afterwards and hands it back via set_cache(); the
+            // sizes must be known before the PCI BAR is laid out.
+            if acked_protocol_features & VhostUserProtocolFeatures::SHMEM.bits() != 0 {
+                let cfg = vu
+                    .socket_handle()
+                    .get_shmem_config()
+                    .map_err(Error::VhostUserGetShmemConfig)?;
+                let n = (cfg.nregions as usize).min(cfg.memory_sizes.len());
+                shmem_sizes = cfg.memory_sizes[..n].to_vec();
+                info!(
+                    "generic vhost-user: backend requests {n} shared memory region(s): {shmem_sizes:?}"
+                );
             }
 
             (
@@ -176,11 +310,24 @@ since the backend only supports {backend_num_queues}\n",
             },
             id,
             cache,
+            shmem_sizes,
             seccomp_action,
             exit_evt,
             access_platform_enabled,
             cfg_warning: AtomicBool::new(false),
         })
+    }
+
+    /// Window sizes the backend asked for during negotiation, one per region.
+    /// Empty when SHARED MEMORY was not negotiated. The VMM allocates these
+    /// and calls [`Self::set_cache`] before the device is activated.
+    pub fn shmem_sizes(&self) -> &[u64] {
+        &self.shmem_sizes
+    }
+
+    /// Hand the device the window the VMM allocated for it.
+    pub fn set_cache(&mut self, cache: VirtioSharedMemoryList) {
+        self.cache = Some(cache);
     }
 
     fn state(&self) -> result::Result<State, MigratableError> {
@@ -301,6 +448,10 @@ impl VirtioDevice for GenericVhostUser {
             .then(|| {
                 let mut handler = FrontendReqHandler::new(Arc::new(BackendReqHandler {
                     interrupt_cb: interrupt_cb.clone(),
+                    shmem: self.cache.as_ref().map(|c| ShmemWindow {
+                        addr: c.mapping.as_ptr() as u64,
+                        len: c.mapping.size() as u64,
+                    }),
                 }))
                 .map_err(|e| {
                     crate::ActivateError::VhostUserSetup(Error::FrontendReqHandlerCreation(e))
@@ -358,7 +509,7 @@ impl VirtioDevice for GenericVhostUser {
     }
 
     fn get_shm_regions(&self) -> Option<VirtioSharedMemoryList> {
-        self.cache.as_ref().map(|cache| cache.0.clone())
+        self.cache.clone()
     }
 
     fn set_shm_regions(
@@ -366,7 +517,7 @@ impl VirtioDevice for GenericVhostUser {
         shm_regions: VirtioSharedMemoryList,
     ) -> result::Result<(), crate::Error> {
         if let Some(cache) = self.cache.as_mut() {
-            cache.0 = shm_regions;
+            *cache = shm_regions;
             Ok(())
         } else {
             Err(crate::Error::SetShmRegionsNotSupported)
@@ -384,9 +535,9 @@ impl VirtioDevice for GenericVhostUser {
         let mut mappings = Vec::new();
         if let Some(cache) = self.cache.as_ref() {
             mappings.push(UserspaceMapping {
-                mem_slot: cache.0.mem_slot,
-                addr: cache.0.addr,
-                mapping: cache.0.mapping.clone(),
+                mem_slot: cache.mem_slot,
+                addr: cache.addr,
+                mapping: cache.mapping.clone(),
                 mergeable: false,
             });
         }
