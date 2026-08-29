@@ -407,14 +407,43 @@ impl<S: VhostUserFrontendReqHandler> EpollHelperHandler for VhostUserEpollHandle
             }
             BACKEND_REQ_EVENT => {
                 if let Some(backend_req_handler) = self.backend_req_handler.as_mut() {
-                    backend_req_handler
-                        .handle_request()
-                        .map(|_| ())
-                        .map_err(|e| {
-                            EpollHelperError::HandleEvent(anyhow!(
-                                "Failed to handle request from vhost-user backend: {e:?}"
-                            ))
-                        })
+                    match backend_req_handler.handle_request() {
+                        Ok(_) => Ok(()),
+                        // A request the HANDLER refused is not a broken
+                        // channel. `handle_request` has already answered the
+                        // backend for us -- it calls `send_ack_message` with
+                        // this very result before returning it -- so the
+                        // backend has been told its request failed and the
+                        // two ends are still in step.
+                        //
+                        // Treating it as fatal costs the whole device: the
+                        // error marks it disconnected and terminates the
+                        // epoll worker, so every later request from a backend
+                        // that is alive and well goes unanswered and its
+                        // guest hangs on the next one. A backend that asks
+                        // for something the VMM cannot do -- a SHMEM_MAP that
+                        // does not fit the window is the obvious one -- can
+                        // then never recover, however correct its own
+                        // handling of the refusal is.
+                        //
+                        // ReqHandlerError is the variant `handle_request`
+                        // produces for exactly this case, by `map_err` on
+                        // each handler call; every other variant means the
+                        // socket is broken or the stream is out of sync, and
+                        // those stay fatal.
+                        Err(VhostUserError::ReqHandlerError(e)) => {
+                            warn!(
+                                "vhost-user backend request refused for socket {}: {e:?} \
+                                 -- the backend has been sent the failure and the device \
+                                 stays up",
+                                self.socket_path
+                            );
+                            Ok(())
+                        }
+                        Err(e) => Err(EpollHelperError::HandleEvent(anyhow!(
+                            "Failed to handle request from vhost-user backend: {e:?}"
+                        ))),
+                    }
                 } else {
                     Ok(())
                 }
