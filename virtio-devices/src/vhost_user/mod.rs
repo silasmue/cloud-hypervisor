@@ -1238,6 +1238,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn generic_device_offers_device_type_features() {
+        let version_1 = 1 << VIRTIO_F_VERSION_1;
+        let protocol_features = VhostUserVirtioFeatures::PROTOCOL_FEATURES.bits();
+        // The first and last bit of both ranges.
+        let device_type = 1 | (1 << 23) | (1 << 50) | (1 << 63);
+
+        // VIRTIO_F_RING_PACKED, VIRTIO_F_RING_RESET, VIRTIO_F_ADMIN_VQ and the
+        // reserved bits next to both ranges must not reach the guest.
+        let unsupported = (1 << 24) | (1 << 34) | (1 << 40) | (1 << 41) | (1 << 49);
+        let backend_features = version_1 | protocol_features | device_type | unsupported;
+        let device = generic_device(backend_features, false);
+        assert_eq!(device.features(), version_1 | device_type);
+
+        // Nothing is offered that the backend does not advertise.
+        let device = generic_device(version_1 | protocol_features, false);
+        assert_eq!(device.features(), version_1);
+    }
+
     fn activated_vring_base(avail_idx: u16, restoring: bool, saved_bases: Option<Vec<u64>>) -> u32 {
         use vm_memory::Bytes;
         use vmm_sys_util::tempfile::TempFile;

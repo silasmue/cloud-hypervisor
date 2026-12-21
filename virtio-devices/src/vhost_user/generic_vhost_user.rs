@@ -27,6 +27,14 @@ use crate::{
 
 pub type State = VhostUserState<()>;
 
+/// Feature bits that belong to the device type: 0 to 23 and 50 to 63. The driver
+/// and the backend agree on them, so Cloud Hypervisor passes them through.
+///
+/// VIRTIO 1.4 section 2.2 also lists 41, 42 and 64 to 127. Bits 41 and 42 are
+/// legacy virtio-net features and 41 is now VIRTIO_F_ADMIN_VQ. Bits above 63 do
+/// not fit into the vhost-user feature word.
+const VIRTIO_DEVICE_TYPE_FEATURES: u64 = 0xfffc_0000_00ff_ffff;
+
 struct BackendReqHandler {
     interrupt_cb: Arc<dyn VirtioInterrupt>,
 }
@@ -108,7 +116,7 @@ impl GenericVhostUser {
                 | VhostUserProtocolFeatures::DEVICE_STATE
                 | VhostUserProtocolFeatures::BACKEND_REQ;
 
-            let avail_features = super::DEFAULT_VIRTIO_FEATURES;
+            let avail_features = super::DEFAULT_VIRTIO_FEATURES | VIRTIO_DEVICE_TYPE_FEATURES;
 
             let (acked_features, acked_protocol_features) = vu.negotiate_features(
                 avail_features,

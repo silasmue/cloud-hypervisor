@@ -20,6 +20,16 @@ never be implemented by Cloud Hypervisor. Other versions require
 messages that have not been standardized. In the future, these
 versions might be supported.
 
+## Feature negotiation
+
+Cloud Hypervisor offers the guest every feature bit of the device type (0 to 23
+and 50 to 63) that the backend advertises. It does not know what these bits
+mean, so a backend must only advertise features that it can provide with the
+configured queues and the protocol messages that Cloud Hypervisor supports.
+
+Of the other feature bits, only those that Cloud Hypervisor implements are
+offered.
+
 ## Examples
 
 virtiofsd meets these requirements if the `--tag` argument is passed.
