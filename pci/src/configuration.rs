@@ -47,7 +47,8 @@ const MSIX_CAPABILITY_REGISTER_MASK: u32 = 0xc000_0000;
 const NUM_BAR_REGS: usize = 6;
 const CAPABILITY_LIST_HEAD_OFFSET: usize = 0x34;
 const FIRST_CAPABILITY_OFFSET: usize = 0x40;
-const CAPABILITY_MAX_OFFSET: usize = 192;
+const CAPABILITY_MAX_OFFSET: usize = 0x100;
+const CAPABILITY_HEADER_SIZE: usize = 2;
 const PCI_EXT_CAP_HEADER_SIZE: u32 = 4;
 pub(crate) const PCIE_CONFIG_SPACE_SIZE: u32 = 0x1000;
 pub(crate) const PCI_EXT_CAP_ALIGN: u32 = 4;
@@ -984,15 +985,14 @@ impl PciConfiguration {
     }
 
     /// Adds the capability `cap_data` to the list of capabilities.
-    /// `cap_data` should include the two-byte PCI capability header (type, next),
-    /// but not populate it. Correct values will be generated automatically based
-    /// on `cap_data.id()`.
+    /// `cap_data` does not include the two-byte PCI capability header (type,
+    /// next). It is generated automatically based on `cap_data.id()`.
     pub fn add_capability(&mut self, cap_data: &dyn PciCapability) -> Result<usize> {
-        let total_len = cap_data.bytes().len();
         // Check that the length is valid.
         if cap_data.bytes().is_empty() {
             return Err(Error::CapabilityEmpty);
         }
+        let total_len = CAPABILITY_HEADER_SIZE + cap_data.bytes().len();
         let (cap_offset, tail_offset) = match self.last_capability {
             Some((offset, len)) => (Self::next_dword(offset, len), offset + 1),
             None => (FIRST_CAPABILITY_OFFSET, CAPABILITY_LIST_HEAD_OFFSET),
@@ -1008,7 +1008,7 @@ impl PciConfiguration {
         self.write_byte_internal(cap_offset, cap_data.id() as u8, false);
         self.write_byte_internal(cap_offset + 1, 0, false); // Next pointer.
         for (i, byte) in cap_data.bytes().iter().enumerate() {
-            self.write_byte_internal(cap_offset + i + 2, *byte, false);
+            self.write_byte_internal(cap_offset + CAPABILITY_HEADER_SIZE + i, *byte, false);
         }
         self.last_capability = Some((cap_offset, total_len));
 
@@ -1204,6 +1204,51 @@ mod tests {
         fn id(&self) -> PciCapabilityId {
             PciCapabilityId::VendorSpecific
         }
+    }
+
+    #[test]
+    fn capabilities_use_space_up_to_0x100() {
+        struct VendorCap(Vec<u8>);
+
+        impl PciCapability for VendorCap {
+            fn bytes(&self) -> &[u8] {
+                &self.0
+            }
+
+            fn id(&self) -> PciCapabilityId {
+                PciCapabilityId::VendorSpecific
+            }
+        }
+
+        let mut cfg = PciConfiguration::new(
+            0x1234,
+            0x5678,
+            0x1,
+            PciClassCode::MultimediaController,
+            &PciMultimediaSubclass::AudioController,
+            None,
+            0xABCD,
+            0x2468,
+            None,
+            None,
+        );
+
+        // 22 bytes and the header, the size of a virtio shared memory
+        // capability.
+        for offset in (0x40..0xe8).step_by(24) {
+            let cap = VendorCap(vec![0xaa; 22]);
+            assert_eq!(cfg.add_capability(&cap).unwrap(), offset);
+        }
+
+        // The remaining 24 bytes have to hold the header as well.
+        assert!(matches!(
+            cfg.add_capability(&VendorCap(vec![0xaa; 23])),
+            Err(Error::CapabilitySpaceFull(25))
+        ));
+        let cap = VendorCap(vec![0xaa; 22]);
+        assert_eq!(cfg.add_capability(&cap).unwrap(), 0xe8);
+        assert_eq!(cfg.read_reg(0xfc / 4), 0xaaaa_aaaa);
+        assert_eq!(cfg.read_reg(0x100 / 4), 0);
     }
 
     #[test]
