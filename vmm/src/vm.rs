@@ -3510,6 +3510,34 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn guest_write_to_read_only_file_mapping_exits() {
+        let code = [
+            0xbb, 0x00, 0x20, /* mov $0x2000, %bx */
+            0x8a, 0x07, /* mov (%bx), %al */
+            0x88, 0x07, /* mov %al, (%bx) */
+            0xf4, /* hlt */
+        ];
+        let (vm, slot_allocator, _mem, mut vcpu) = real_mode_guest(&code);
+
+        let region = GuestRegion::from_file(
+            vm_memory::FileOffset::new(File::open("/dev/zero").unwrap(), 0),
+            0x1000,
+            0x1000,
+            GuestAddress(0x2000),
+            libc::PROT_READ,
+            vm,
+            slot_allocator,
+        )
+        .unwrap();
+        region.register().unwrap();
+
+        // The read is served by the mapping, only the write exits. Without
+        // VmOps an MMIO exit is reported as VmExit::Ignore.
+        assert!(matches!(vcpu.run().unwrap(), VmExit::Ignore));
+        assert!(matches!(vcpu.run().unwrap(), VmExit::Reset));
+    }
 }
 
 #[cfg(target_arch = "aarch64")]

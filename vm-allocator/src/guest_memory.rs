@@ -113,7 +113,8 @@ impl GuestRegion {
     }
 
     /// Create a shared file mapping with the requested host address alignment.
-    /// The returned region owns the allocation but is not registered yet.
+    /// The returned region owns the allocation but is not registered yet. It is
+    /// read-only for the guest if `prot` lacks `PROT_WRITE`.
     pub fn from_file(
         file_offset: FileOffset,
         size: usize,
@@ -152,7 +153,7 @@ impl GuestRegion {
             vm,
             slot_allocator,
             false,
-            false,
+            prot & libc::PROT_WRITE == 0,
             false,
             hypervisor::MemoryVisibility::Shared,
         )?;
