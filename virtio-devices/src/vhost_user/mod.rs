@@ -1187,56 +1187,53 @@ mod tests {
         backend.join().unwrap();
     }
 
+    // Creates a generic device on a fake backend that offers the given features.
+    fn generic_device(backend_features: u64, access_platform_enabled: bool) -> GenericVhostUser {
+        let temp_dir = TempDir::new_with_prefix("/tmp/vhost-user-features-").unwrap();
+        let socket_path = temp_dir.as_path().join("backend.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let backend = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert!(read_request(&mut stream, FrontendReq::SET_OWNER).is_empty());
+            assert!(read_request(&mut stream, FrontendReq::GET_FEATURES).is_empty());
+            write_reply(&mut stream, FrontendReq::GET_FEATURES, backend_features);
+            assert!(read_request(&mut stream, FrontendReq::GET_PROTOCOL_FEATURES).is_empty());
+            write_reply(&mut stream, FrontendReq::GET_PROTOCOL_FEATURES, 0);
+            assert_eq!(
+                read_request(&mut stream, FrontendReq::SET_PROTOCOL_FEATURES),
+                0u64.to_ne_bytes()
+            );
+        });
+
+        let device = GenericVhostUser::new(
+            "test".to_string(),
+            socket_path.to_str().unwrap(),
+            vec![256],
+            vm_virtio::VirtioDeviceType::Fs as u32,
+            None,
+            SeccompAction::Allow,
+            EventFd::new(libc::EFD_NONBLOCK).unwrap(),
+            access_platform_enabled,
+            None,
+            None,
+        )
+        .unwrap();
+        backend.join().unwrap();
+        device
+    }
+
     #[test]
     fn access_platform_is_preserved_in_guest_features() {
         let access_platform = 1u64 << VIRTIO_F_ACCESS_PLATFORM;
         let protocol_features = VhostUserVirtioFeatures::PROTOCOL_FEATURES.bits();
         for enabled in [false, true] {
             for backend_features in [protocol_features, protocol_features | access_platform] {
-                let temp_dir = TempDir::new_with_prefix("/tmp/vhost-user-features-").unwrap();
-                let socket_path = temp_dir.as_path().join("backend.sock");
-                let listener = UnixListener::bind(&socket_path).unwrap();
-                let backend = thread::spawn(move || {
-                    let (mut stream, _) = listener.accept().unwrap();
-                    assert!(read_request(&mut stream, FrontendReq::SET_OWNER).is_empty());
-                    assert!(read_request(&mut stream, FrontendReq::GET_FEATURES).is_empty());
-                    for value in [
-                        u32::from(FrontendReq::GET_FEATURES),
-                        VhostUserHeaderFlag::REPLY.bits() | 1,
-                        8,
-                    ] {
-                        stream.write_all(&value.to_ne_bytes()).unwrap();
-                    }
-                    stream.write_all(&backend_features.to_ne_bytes()).unwrap();
-                    assert!(
-                        read_request(&mut stream, FrontendReq::GET_PROTOCOL_FEATURES).is_empty()
-                    );
-                    write_reply(&mut stream, FrontendReq::GET_PROTOCOL_FEATURES, 0);
-                    assert_eq!(
-                        read_request(&mut stream, FrontendReq::SET_PROTOCOL_FEATURES),
-                        0u64.to_ne_bytes()
-                    );
-                });
-
-                let mut device = GenericVhostUser::new(
-                    "test".to_string(),
-                    socket_path.to_str().unwrap(),
-                    vec![256],
-                    vm_virtio::VirtioDeviceType::Fs as u32,
-                    None,
-                    SeccompAction::Allow,
-                    EventFd::new(libc::EFD_NONBLOCK).unwrap(),
-                    enabled,
-                    None,
-                    None,
-                )
-                .unwrap();
+                let mut device = generic_device(backend_features, enabled);
                 assert_eq!(device.features() & access_platform != 0, enabled);
                 device.ack_features(access_platform);
                 let state: VhostUserState<()> = device.snapshot().unwrap().to_state().unwrap();
                 assert_eq!(state.avail_features, device.features());
                 assert_eq!(state.acked_features & access_platform != 0, enabled);
-                backend.join().unwrap();
             }
         }
     }
