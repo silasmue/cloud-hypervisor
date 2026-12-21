@@ -3349,6 +3349,11 @@ impl GuestDebuggable for Vm {
 #[cfg(all(feature = "kvm", target_arch = "x86_64"))]
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicU32;
+
+    use hypervisor::{Vcpu, VmExit};
+    use vm_allocator::{GuestMemory, GuestRegion, MemorySlotAllocator};
+
     use super::*;
 
     fn test_vm_state_transitions(state: VmState) {
@@ -3416,23 +3421,16 @@ mod tests {
         test_vm_state_transitions(VmState::Paused);
     }
 
-    #[test]
-    pub(crate) fn test_vm() {
-        use std::sync::atomic::AtomicU32;
-
-        use hypervisor::VmExit;
-        use vm_allocator::{GuestMemory, GuestRegion, MemorySlotAllocator};
-        // This example based on https://lwn.net/Articles/658511/
-        let code = [
-            0xba, 0xf8, 0x03, /* mov $0x3f8, %dx */
-            0x00, 0xd8, /* add %bl, %al */
-            0x04, b'0', /* add $'0', %al */
-            0xee, /* out %al, (%dx) */
-            0xb0, b'\n', /* mov $'\n', %al */
-            0xee,  /* out %al, (%dx) */
-            0xf4,  /* hlt */
-        ];
-
+    /// Create a VM whose vCPU executes `code` in real mode from guest address
+    /// 0x1000. The returned memory holds the code.
+    fn real_mode_guest(
+        code: &[u8],
+    ) -> (
+        Arc<dyn hypervisor::Vm>,
+        Arc<MemorySlotAllocator>,
+        GuestMemory,
+        Box<dyn Vcpu>,
+    ) {
         let mem_size = 0x1000;
         let load_addr = GuestAddress(0x1000);
 
@@ -3449,21 +3447,22 @@ mod tests {
             vm_memory::MmapRegion::new(mem_size).unwrap(),
             load_addr,
             Arc::clone(&vm),
-            slot_allocator,
+            Arc::clone(&slot_allocator),
             false,
             false,
             false,
             hypervisor::MemoryVisibility::Shared,
         )
         .unwrap();
-        let mem = GuestMemory::from_regions(vec![region]).unwrap().memory();
-        mem.write_slice(&code, load_addr)
+        let guest_memory = GuestMemory::from_regions(vec![region]).unwrap();
+        let mem = guest_memory.memory();
+        mem.write_slice(code, load_addr)
             .expect("Writing code to memory failed");
         for region in mem.iter() {
             region.register().expect("Cannot configure guest memory");
         }
 
-        let mut vcpu = vm
+        let vcpu = vm
             .create_vcpu(0, None, Default::default())
             .expect("new Vcpu failed");
 
@@ -3474,9 +3473,30 @@ mod tests {
 
         let mut vcpu_regs = vcpu.get_regs().expect("get regs failed");
         vcpu_regs.set_rip(0x1000);
+        vcpu_regs.set_rflags(2);
+        vcpu.set_regs(&vcpu_regs).expect("set regs failed");
+
+        (vm, slot_allocator, guest_memory, vcpu)
+    }
+
+    #[test]
+    pub(crate) fn test_vm() {
+        // This example based on https://lwn.net/Articles/658511/
+        let code = [
+            0xba, 0xf8, 0x03, /* mov $0x3f8, %dx */
+            0x00, 0xd8, /* add %bl, %al */
+            0x04, b'0', /* add $'0', %al */
+            0xee, /* out %al, (%dx) */
+            0xb0, b'\n', /* mov $'\n', %al */
+            0xee,  /* out %al, (%dx) */
+            0xf4,  /* hlt */
+        ];
+
+        let (_vm, _slot_allocator, _mem, mut vcpu) = real_mode_guest(&code);
+
+        let mut vcpu_regs = vcpu.get_regs().expect("get regs failed");
         vcpu_regs.set_rax(2);
         vcpu_regs.set_rbx(3);
-        vcpu_regs.set_rflags(2);
         vcpu.set_regs(&vcpu_regs).expect("set regs failed");
 
         loop {
