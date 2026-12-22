@@ -45,6 +45,10 @@ vmm-sys-util = "0.15.0"
 [workspace]
 members = ["."]
 
+# As in ../Cargo.toml.
+[patch.crates-io]
+vfio_user = { path = "../../vfio-user-rs" }
+
 [[bin]]
 doc = false
 name = "balloon"

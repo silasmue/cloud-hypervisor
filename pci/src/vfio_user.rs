@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+mod ioevents;
+
 use std::any::Any;
 use std::os::unix::prelude::AsRawFd;
 use std::sync::{Arc, Barrier, Mutex};
@@ -37,6 +39,7 @@ pub struct VfioUserPciDevice {
     vm: Arc<dyn hypervisor::Vm>,
     client: Arc<Mutex<Client>>,
     common: VfioCommon,
+    io_events: Vec<ioevents::RegionEvents>,
     memory_slot_allocator: Arc<MemorySlotAllocator>,
     bdf: PciBdf,
 }
@@ -115,13 +118,18 @@ impl VfioUserPciDevice {
             vm,
             client,
             common,
+            io_events: Vec::new(),
             memory_slot_allocator,
             bdf,
         })
     }
 
-    /// Map all of the MMIO regions.
-    pub fn map_mmio_regions(&mut self) -> Result<(), VfioUserPciDeviceError> {
+    /// Map all of the MMIO regions and register the region I/O fds the server
+    /// offers for the ranges of `bars` that stay trapped.
+    pub fn map_mmio_regions(
+        &mut self,
+        bars: &[PciBarConfiguration],
+    ) -> Result<(), VfioUserPciDeviceError> {
         for mmio_region in &mut self.common.bars {
             let (region_flags, region_size, file_offset, sparse_areas) = {
                 let client = self.client.lock().unwrap();
@@ -203,6 +211,47 @@ impl VfioUserPciDevice {
 
                     mmio_region.bar_memory_regions.push(bar_memory_region);
                 }
+            }
+        }
+
+        // Resolve descriptors only after the mappable areas are known.
+        for bar in bars {
+            if bar.idx() >= VFIO_PCI_ROM_REGION_INDEX as usize {
+                continue;
+            }
+            let index = bar.idx() as u32;
+            let Some(region) = self.common.bars.iter().find(|r| r.index == index) else {
+                continue;
+            };
+            let mapped: Vec<_> = region
+                .bar_memory_regions
+                .iter()
+                .map(|r| (r.offset, r.region.lock().unwrap().len()))
+                .collect();
+            let msix = self.common.interrupt.msix.as_ref();
+            let mut client = self.client.lock().unwrap();
+            let size = client
+                .region(index)
+                .ok_or(VfioUserPciDeviceError::MissingRegion(index))?
+                .size;
+            if let Some(mut events) = ioevents::RegionEvents::query(
+                &self.id,
+                Arc::clone(&self.vm),
+                &mut client,
+                bar,
+                size,
+                |offset, len| {
+                    mapped
+                        .iter()
+                        .any(|&(start, size)| offset < start + size && start < offset + len)
+                        || msix.is_some_and(|m| m.overlaps(index, offset, len))
+                },
+            )
+            .map_err(VfioUserPciDeviceError::Client)?
+            {
+                events.assign(bar.addr());
+                events.log_summary();
+                self.io_events.push(events);
             }
         }
 
@@ -385,9 +434,27 @@ impl PciDevice for VfioUserPciDevice {
 
     fn move_bar(&mut self, bar_idx: usize, new_base: u64) -> Result<(), io::Error> {
         info!("Moving BAR {bar_idx} -> 0x{new_base:x}");
-        self.common
+        let events = self.io_events.iter_mut().find(|e| e.index == bar_idx);
+        let Some(events) = events else {
+            return self
+                .common
+                .move_bar(bar_idx, new_base)
+                .map_err(io::Error::other);
+        };
+        let previous = events.unassign()?;
+        let result = self
+            .common
             .move_bar(bar_idx, new_base)
-            .map_err(io::Error::other)
+            .map_err(io::Error::other);
+        let base = if result.is_ok() {
+            Some(new_base)
+        } else {
+            previous
+        };
+        if let Some(base) = base {
+            events.assign(base);
+        }
+        result
     }
 
     fn id(&self) -> Option<String> {
@@ -401,6 +468,7 @@ impl PciDevice for VfioUserPciDevice {
 
 impl Drop for VfioUserPciDevice {
     fn drop(&mut self) {
+        self.io_events.clear();
         self.unmap_mmio_regions();
 
         if let Some(msix) = &self.common.interrupt.msix

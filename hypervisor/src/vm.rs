@@ -266,6 +266,34 @@ pub trait Vm: Send + Sync + Any {
     ) -> Result<()>;
     /// Unregister an event from a certain address it has been previously registered to.
     fn unregister_ioevent(&self, fd: &EventFd, addr: &IoEventAddress) -> Result<()>;
+
+    /// Registers an event for writes of exactly `len` bytes at `addr` (0: any
+    /// length), and with `datamatch` only for writes of that value: the fields of
+    /// KVM_IOEVENTFD as given. `register_ioevent` derives the length from the
+    /// datamatch type instead.
+    fn register_ioevent_exact(
+        &self,
+        _fd: &EventFd,
+        _addr: &IoEventAddress,
+        _len: u32,
+        _datamatch: Option<u64>,
+    ) -> Result<()> {
+        Err(HypervisorVmError::RegisterIoEvent(anyhow::anyhow!(
+            "Exact ioeventfd lengths are unsupported"
+        )))
+    }
+    /// Unregister an event registered with `register_ioevent_exact`, with the same arguments.
+    fn unregister_ioevent_exact(
+        &self,
+        _fd: &EventFd,
+        _addr: &IoEventAddress,
+        _len: u32,
+        _datamatch: Option<u64>,
+    ) -> Result<()> {
+        Err(HypervisorVmError::UnregisterIoEvent(anyhow::anyhow!(
+            "Exact ioeventfd lengths are unsupported"
+        )))
+    }
     /// Construct a routing entry
     fn make_routing_entry(&self, gsi: u32, config: &InterruptSourceConfig) -> IrqRoutingEntry;
     /// Sets the GSI routing table entries, overwriting any previously set

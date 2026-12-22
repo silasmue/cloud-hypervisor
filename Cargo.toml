@@ -183,3 +183,9 @@ unexpected_cfgs = { level = "warn", check-cfg = [
   'cfg(fuzzing)',
 ] }
 unreachable_pub = "deny"
+
+# vfio_user with VFIO_USER_DEVICE_GET_REGION_IO_FDS, which no release has yet.
+# The path is the Caraxes vendored copy next to this tree:
+# vendor/vfio-user-rs beside vendor/cloud-hypervisor.
+[patch.crates-io]
+vfio_user = { path = "../vfio-user-rs" }

@@ -139,7 +139,6 @@ pub use kvm_ioctls::{self, Cap, Kvm, VcpuExit};
 use log::error;
 use thiserror::Error;
 use vfio_ioctls::VfioDeviceFd;
-#[cfg(target_arch = "x86_64")]
 use vmm_sys_util::ioctl::ioctl_with_ref;
 #[cfg(target_arch = "x86_64")]
 use vmm_sys_util::{fam::FamStruct, ioctl_io_nr, ioctl_iow_nr};
@@ -480,7 +479,59 @@ pub struct KvmVm {
     memory_conversion_handler: Arc<OnceLock<Arc<dyn vm::MemoryConversionHandler>>>,
 }
 
+// kvm-ioctls derives the length of an ioeventfd from its datamatch type (0, 4 or
+// 8 bytes). A vfio-user device can also request a fixed width without a match or
+// a match on a single byte.
+vmm_sys_util::ioctl_iow_nr!(
+    KVM_IOEVENTFD,
+    kvm_bindings::KVMIO,
+    0x79,
+    kvm_bindings::kvm_ioeventfd
+);
+
 impl KvmVm {
+    /// KVM_IOEVENTFD with `len` and `datamatch` as given (Documentation/virt/kvm/api.rst,
+    /// "KVM_IOEVENTFD"). A deassign must repeat the arguments of the assign.
+    fn ioeventfd(
+        &self,
+        fd: &EventFd,
+        addr: &IoEventAddress,
+        len: u32,
+        datamatch: Option<u64>,
+        deassign: bool,
+    ) -> io::Result<()> {
+        let mut flags = 0;
+        if datamatch.is_some() {
+            flags |= 1 << kvm_bindings::kvm_ioeventfd_flag_nr_datamatch;
+        }
+        if deassign {
+            flags |= 1 << kvm_bindings::kvm_ioeventfd_flag_nr_deassign;
+        }
+        let addr = match *addr {
+            IoEventAddress::Pio(pio) => {
+                flags |= 1 << kvm_bindings::kvm_ioeventfd_flag_nr_pio;
+                pio
+            }
+            IoEventAddress::Mmio(mmio) => mmio,
+        };
+        let ioeventfd = kvm_bindings::kvm_ioeventfd {
+            datamatch: datamatch.unwrap_or(0),
+            addr,
+            len,
+            fd: fd.as_raw_fd(),
+            flags,
+            ..Default::default()
+        };
+        // SAFETY: the fd is a VM fd and `ioeventfd` a valid kvm_ioeventfd, which the
+        // kernel only reads. The result is checked.
+        let ret = unsafe { ioctl_with_ref(&*self.fd, KVM_IOEVENTFD(), &ioeventfd) };
+        if ret == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
     /// Creates an emulated device in the kernel.
     ///
     /// See the documentation for `KVM_CREATE_DEVICE`.
@@ -822,6 +873,31 @@ impl vm::Vm for KvmVm {
         let addr = &kvm_ioctls::IoEventAddress::from(*addr);
         self.fd
             .unregister_ioevent(fd, addr, NoDatamatch)
+            .map_err(|e| vm::HypervisorVmError::UnregisterIoEvent(e.into()))
+    }
+
+    /// Registers an event for writes of exactly `len` bytes at `addr`, optionally
+    /// only for writes of `datamatch`.
+    fn register_ioevent_exact(
+        &self,
+        fd: &EventFd,
+        addr: &IoEventAddress,
+        len: u32,
+        datamatch: Option<u64>,
+    ) -> vm::Result<()> {
+        self.ioeventfd(fd, addr, len, datamatch, false)
+            .map_err(|e| vm::HypervisorVmError::RegisterIoEvent(e.into()))
+    }
+
+    /// Unregisters an event registered with `register_ioevent_exact`.
+    fn unregister_ioevent_exact(
+        &self,
+        fd: &EventFd,
+        addr: &IoEventAddress,
+        len: u32,
+        datamatch: Option<u64>,
+    ) -> vm::Result<()> {
+        self.ioeventfd(fd, addr, len, datamatch, true)
             .map_err(|e| vm::HypervisorVmError::UnregisterIoEvent(e.into()))
     }
 
@@ -3671,8 +3747,34 @@ impl KvmVcpu {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(target_arch = "x86_64")]
     use super::*;
+
+    #[test]
+    fn exact_ioeventfd_registration_and_deassignment() {
+        let vm = KvmHypervisor::new()
+            .unwrap()
+            .create_vm(HypervisorVmConfig::default())
+            .unwrap();
+        let event = EventFd::new(libc::EFD_NONBLOCK).unwrap();
+        let addr = IoEventAddress::Mmio(0x1000);
+        for len in [1, 2, 4, 8] {
+            for value in [None, Some(0), Some(42)] {
+                vm.register_ioevent_exact(&event, &addr, len, value)
+                    .unwrap();
+                // A duplicate registration must collide until deassignment.
+                vm.register_ioevent_exact(&event, &addr, len, value)
+                    .unwrap_err();
+                vm.unregister_ioevent_exact(&event, &addr, len, value)
+                    .unwrap();
+                vm.register_ioevent_exact(&event, &addr, len, value)
+                    .unwrap();
+                vm.unregister_ioevent_exact(&event, &addr, len, value)
+                    .unwrap();
+            }
+        }
+        vm.register_ioevent_exact(&event, &addr, 3, None)
+            .unwrap_err();
+    }
 
     #[cfg(target_arch = "x86_64")]
     struct TscDeadlineVm {

@@ -5032,7 +5032,7 @@ impl DeviceManager {
         vfio_user_pci_device
             .lock()
             .unwrap()
-            .map_mmio_regions()
+            .map_mmio_regions(&bars)
             .map_err(DeviceManagerError::VfioUserMapRegion)?;
 
         let mut node = device_node!(vfio_user_name, vfio_user_pci_device);
