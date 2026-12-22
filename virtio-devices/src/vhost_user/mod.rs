@@ -102,6 +102,10 @@ pub enum Error {
         "The backend does not support PAGEFAULT, which postcopy migration and on-demand restore require"
     )]
     VhostUserPageFaultUnsupported,
+    #[error("Get shared memory config failed")]
+    VhostUserGetShmemConfig(#[source] VhostError),
+    #[error("Invalid shared memory config from the backend: {0}")]
+    VhostUserInvalidShmemConfig(String),
     #[error("Get vring base failed")]
     VhostUserGetVringBase(#[source] VhostError),
     #[error("Set owner failed")]
@@ -244,6 +248,7 @@ impl Error {
             Error::VhostUserGetFeatures(e)
             | Error::VhostUserGetQueueMaxNum(e)
             | Error::VhostUserGetProtocolFeatures(e)
+            | Error::VhostUserGetShmemConfig(e)
             | Error::VhostUserGetVringBase(e)
             | Error::VhostUserSetOwner(e)
             | Error::VhostUserSetFeatures(e)
