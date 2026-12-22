@@ -1682,6 +1682,27 @@ components:
         pci_device_id:
           type: integer
           format: uint8
+        x_readonly_mmap_areas:
+          type: array
+          items:
+            $ref: "#/components/schemas/UserDeviceReadonlyMmapArea"
+
+    UserDeviceReadonlyMmapArea:
+      required:
+        - region
+        - offset
+        - size
+      type: object
+      properties:
+        region:
+          type: integer
+          format: uint32
+        offset:
+          type: integer
+          format: int64
+        size:
+          type: integer
+          format: int64
 
     TpmConfig:
       required:

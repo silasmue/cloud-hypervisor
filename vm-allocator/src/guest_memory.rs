@@ -148,7 +148,7 @@ impl GuestRegion {
             vm,
             slot_allocator,
             false,
-            false,
+            prot & libc::PROT_WRITE == 0,
             false,
             hypervisor::MemoryVisibility::Shared,
         )?;
@@ -470,5 +470,77 @@ impl GuestMemoryBackend for GuestMemory {
 
     fn iter(&self) -> impl Iterator<Item = &Self::R> {
         self.0.iter()
+    }
+}
+
+#[cfg(all(test, feature = "kvm"))]
+mod tests {
+    use std::fs::OpenOptions;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicU32;
+
+    use super::*;
+    use crate::page_size::get_page_size;
+
+    #[test]
+    fn file_mapping_permissions_survive_relocation() {
+        let page = get_page_size();
+        let vm = hypervisor::new()
+            .unwrap()
+            .create_vm(hypervisor::HypervisorVmConfig::default())
+            .unwrap();
+        let slots = Arc::new(MemorySlotAllocator::new(
+            Arc::new(AtomicU32::new(0)),
+            Arc::new(Mutex::new(Vec::new())),
+        ));
+        for (prot, readonly) in [
+            (libc::PROT_READ, true),
+            (libc::PROT_READ | libc::PROT_WRITE, false),
+        ] {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/zero")
+                .unwrap();
+            let mut region = GuestRegion::from_file(
+                FileOffset::new(file, 0),
+                page as usize,
+                page as usize,
+                GuestAddress(page),
+                prot,
+                Arc::clone(&vm),
+                Arc::clone(&slots),
+            )
+            .unwrap();
+            assert_eq!(region.readonly, readonly);
+            region.register().unwrap();
+            let slot = region.slot().unwrap();
+            // KVM accepts an existing slot again, but not with another
+            // KVM_MEM_READONLY, so this reads back the flag it holds.
+            let slot_accepts = |region: &GuestRegion, readonly| {
+                // SAFETY: the slot keeps its mapping, which `region` holds.
+                unsafe {
+                    vm.create_user_memory_region(
+                        slot,
+                        region.start_addr().raw_value(),
+                        page as usize,
+                        region.as_ptr(),
+                        readonly,
+                        false,
+                        hypervisor::MemoryVisibility::Shared,
+                    )
+                }
+                .is_ok()
+            };
+            assert!(slot_accepts(&region, readonly));
+            assert!(!slot_accepts(&region, !readonly));
+            region.move_guest_address(GuestAddress(2 * page)).unwrap();
+            assert!(slot_accepts(&region, readonly));
+            assert!(!slot_accepts(&region, !readonly));
+            assert_eq!(region.start_addr(), GuestAddress(2 * page));
+            assert_eq!(region.slot(), Some(slot));
+            assert_eq!(region.readonly, readonly);
+            assert!(region.is_registered());
+        }
     }
 }

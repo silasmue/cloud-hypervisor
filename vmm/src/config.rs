@@ -22,7 +22,7 @@ use option_parser::split_commas;
 use option_parser::{
     ByteSized, IntegerList, OptionParser, OptionParserError, StringList, Toggle, Tuple, TupleList,
 };
-use pci::NUM_DEVICE_IDS;
+use pci::{NUM_DEVICE_IDS, UserDeviceReadonlyMmapArea};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use virtio_bindings::virtio_blk::VIRTIO_BLK_ID_BYTES;
@@ -2819,13 +2819,16 @@ impl DeviceConfig {
 }
 
 impl UserDeviceConfig {
-    pub const SYNTAX: &'static str = "Userspace device \
-        \"socket=<socket_path>,id=<device_id>,\
-        pci_segment=<segment_id>,pci_device_id=<pci_slot>\"";
+    pub const SYNTAX: &'static str = "Userspace device \"socket=<socket_path>,id=<device_id>,\
+        pci_segment=<segment_id>,pci_device_id=<pci_slot>,\
+        x_readonly_mmap_areas=[<region>:<offset>:<size>...]\"";
 
     pub fn parse(user_device: &str) -> Result<Self> {
         let mut parser = OptionParser::new();
-        parser.add("socket").add_all(PciDeviceCommonConfig::OPTIONS);
+        parser
+            .add("socket")
+            .add_all(PciDeviceCommonConfig::OPTIONS)
+            .add("x_readonly_mmap_areas");
         parser.parse(user_device).map_err(Error::ParseUserDevice)?;
 
         let pci_common = PciDeviceCommonConfig::parse(user_device)?;
@@ -2834,7 +2837,16 @@ impl UserDeviceConfig {
             .map(PathBuf::from)
             .ok_or(Error::ParseUserDeviceSocketMissing)?;
 
-        Ok(UserDeviceConfig { pci_common, socket })
+        let x_readonly_mmap_areas = parser
+            .convert::<ReadonlyMmapAreaList>("x_readonly_mmap_areas")
+            .map_err(Error::ParseUserDevice)?
+            .map(|areas| areas.0)
+            .unwrap_or_default();
+        Ok(UserDeviceConfig {
+            pci_common,
+            socket,
+            x_readonly_mmap_areas,
+        })
     }
 
     pub fn validate(&self, vm_config: &VmConfig) -> ValidationResult<()> {
@@ -2843,6 +2855,62 @@ impl UserDeviceConfig {
         }
 
         self.pci_common.validate(vm_config, true)
+    }
+}
+
+struct ReadonlyMmapAreaList(Vec<UserDeviceReadonlyMmapArea>);
+
+impl FromStr for ReadonlyMmapAreaList {
+    type Err = String;
+
+    fn from_str(s: &str) -> result::Result<Self, Self::Err> {
+        let number = |s: &str| {
+            let s = s.trim();
+            match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+                Some(hex) => u64::from_str_radix(hex, 16),
+                None => s.parse(),
+            }
+            .map_err(|_| format!("invalid number {s:?}"))
+        };
+        let areas = s
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .split(',')
+            .map(|entry| {
+                let f = entry
+                    .split(':')
+                    .map(number)
+                    .collect::<result::Result<Vec<_>, _>>()?;
+                match f[..] {
+                    [region, offset, size] if u32::try_from(region).is_ok() && size != 0 => {
+                        Ok(UserDeviceReadonlyMmapArea {
+                            region: region as u32,
+                            offset,
+                            size,
+                        })
+                    }
+                    [_, _, 0] => Err("read-only mmap area size must not be zero".into()),
+                    _ => Err(format!("{entry:?} is not <region>:<offset>:<size>")),
+                }
+            })
+            .collect::<result::Result<Vec<_>, _>>()?;
+        for (i, a) in areas.iter().enumerate() {
+            let end = a
+                .offset
+                .checked_add(a.size)
+                .ok_or_else(|| format!("area {i} overflows"))?;
+            for (j, b) in areas[..i].iter().enumerate() {
+                let b_end = b
+                    .offset
+                    .checked_add(b.size)
+                    .ok_or_else(|| format!("area {j} overflows"))?;
+                if a.region == b.region && a.offset < b_end && b.offset < end {
+                    return Err(format!("areas {j} and {i} overlap"));
+                }
+            }
+        }
+        Ok(Self(areas))
     }
 }
 
@@ -4628,6 +4696,41 @@ pub(crate) mod tests {
                 "{value}"
             );
         }
+    }
+
+    #[test]
+    fn test_user_device_readonly_mmap_areas() -> Result<()> {
+        let cfg = UserDeviceConfig::parse(
+            "socket=/tmp/gpu.sock,x_readonly_mmap_areas=[0:0x611000:0x1000,2:0:4096]",
+        )?;
+        assert_eq!(
+            cfg.x_readonly_mmap_areas,
+            vec![
+                UserDeviceReadonlyMmapArea {
+                    region: 0,
+                    offset: 0x611000,
+                    size: 0x1000
+                },
+                UserDeviceReadonlyMmapArea {
+                    region: 2,
+                    offset: 0,
+                    size: 4096
+                },
+            ]
+        );
+        UserDeviceConfig::parse(
+            "socket=/tmp/gpu.sock,x_readonly_mmap_areas=[0:0x1000:0x2000,0:0x2000:0x1000]",
+        )
+        .unwrap_err();
+        UserDeviceConfig::parse("socket=/tmp/gpu.sock,x_readonly_mmap_areas=[0:0:0]").unwrap_err();
+        let old: UserDeviceConfig = serde_json::from_str(r#"{"socket":"/tmp/gpu.sock"}"#).unwrap();
+        assert!(old.x_readonly_mmap_areas.is_empty());
+        assert_eq!(
+            serde_json::from_str::<UserDeviceConfig>(&serde_json::to_string(&cfg).unwrap())
+                .unwrap(),
+            cfg
+        );
+        Ok(())
     }
 
     #[test]
@@ -8607,6 +8710,7 @@ id=\"{id}\",pci_segment={pci_segment},queue_sizes={queue_sizes}"
                 ..Default::default()
             },
             socket: PathBuf::new(),
+            x_readonly_mmap_areas: Vec::new(),
         }]);
         assert_eq!(
             invalid_config.validate(),

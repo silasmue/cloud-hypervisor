@@ -13,6 +13,18 @@ virtual IOMMU is not supported.
 
 The `--user-device socket=<path>` parameter is used to create a vfio-user device when creating the VM specifying the socket to connect to. The device can also be hotplugged with `ch-remote add-user-device socket=<path>`.
 
+## Read-only mmap areas
+
+Use the experimental option
+`x_readonly_mmap_areas=[0:0x611000:0x1000]` on a host with 4 KiB pages to
+keep reads of this page of BAR 0 direct and trap guest writes to the
+VMM. The server must support register writes via `VFIO_USER_REGION_WRITE`.
+Each entry has the form `region:offset:size` in decimal or hexadecimal.
+Offsets are relative to the region. Use nonempty, page-aligned,
+nonoverlapping ranges within a single readable mmap area. Each split
+can consume additional guest memory slots. This policy adds no wire
+messages or flags. It has been tested with KVM memory slots.
+
 ## Example (GPIO device)
 
 There is a simple GPIO device included in the libvfio-user repository:

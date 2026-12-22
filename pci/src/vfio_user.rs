@@ -15,6 +15,7 @@ use thiserror::Error;
 use vfio_bindings::bindings::vfio::*;
 use vfio_ioctls::VfioIrq;
 use vfio_user::{Client, Error as VfioUserError};
+use vm_allocator::page_size::get_page_size;
 use vm_allocator::{
     AddressAllocator, GuestRegion, GuestRegionError, MemorySlotAllocator, SystemAllocator,
 };
@@ -33,6 +34,108 @@ use crate::{
     BarReprogrammingParams, PciBarConfiguration, PciBdf, PciDevice, PciDeviceError, PciSubclass,
     VfioPciError,
 };
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct UserDeviceReadonlyMmapArea {
+    pub region: u32,
+    pub offset: u64,
+    pub size: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct MmapSection {
+    offset: u64,
+    size: u64,
+    readonly: bool,
+}
+
+// Split only explicitly selected regions. Preserve the ordinary mapping
+// path and its alignment fallback for all other regions.
+fn mmap_sections(
+    region: u32,
+    mut areas: Vec<vfio_region_sparse_mmap_area>,
+    requests: &[UserDeviceReadonlyMmapArea],
+) -> Result<Vec<MmapSection>, VfioUserPciDeviceError> {
+    let mut ranges: Vec<_> = requests.iter().filter(|r| r.region == region).collect();
+    if ranges.is_empty() {
+        return Ok(areas
+            .into_iter()
+            .map(|area| MmapSection {
+                offset: area.offset,
+                size: area.size,
+                readonly: false,
+            })
+            .collect());
+    }
+
+    let invalid =
+        |r: &UserDeviceReadonlyMmapArea| VfioUserPciDeviceError::InvalidReadonlyMmapArea {
+            region,
+            offset: r.offset,
+            size: r.size,
+        };
+    let invalid_layout =
+        |a: &vfio_region_sparse_mmap_area| VfioUserPciDeviceError::InvalidMmapArea {
+            region,
+            offset: a.offset,
+            size: a.size,
+        };
+    ranges.sort_unstable_by_key(|r| r.offset);
+    areas.sort_unstable_by_key(|a| a.offset);
+    let mut ranges = ranges.into_iter().peekable();
+    let mut previous_end = 0;
+    let mut sections = Vec::new();
+    let page = get_page_size();
+    for area in areas {
+        let end = area
+            .offset
+            .checked_add(area.size)
+            .ok_or_else(|| invalid_layout(&area))?;
+        if area.size == 0 || area.offset < previous_end {
+            return Err(invalid_layout(&area));
+        }
+        let mut cursor = area.offset;
+        while let Some(range) = ranges.next_if(|r| r.offset < end) {
+            let next = range
+                .offset
+                .checked_add(range.size)
+                .ok_or_else(|| invalid(range))?;
+            if range.offset < cursor
+                || next > end
+                || range.size == 0
+                || !range.offset.is_multiple_of(page)
+                || !range.size.is_multiple_of(page)
+            {
+                return Err(invalid(range));
+            }
+            if cursor < range.offset {
+                sections.push(MmapSection {
+                    offset: cursor,
+                    size: range.offset - cursor,
+                    readonly: false,
+                });
+            }
+            sections.push(MmapSection {
+                offset: range.offset,
+                size: range.size,
+                readonly: true,
+            });
+            cursor = next;
+        }
+        if cursor < end {
+            sections.push(MmapSection {
+                offset: cursor,
+                size: end - cursor,
+                readonly: false,
+            });
+        }
+        previous_end = end;
+    }
+    if let Some(range) = ranges.next() {
+        return Err(invalid(range));
+    }
+    Ok(sections)
+}
 
 pub struct VfioUserPciDevice {
     id: String,
@@ -54,6 +157,18 @@ pub enum VfioUserPciDeviceError {
     MissingRegion(u32),
     #[error("Missing file descriptor for mappable region {0}")]
     MissingRegionFd(u32),
+    #[error(
+        "Read-only area [0x{offset:x}, +0x{size:x}) empty, misaligned, overlapping another one or not in one mmap area of region {region}"
+    )]
+    InvalidReadonlyMmapArea { region: u32, offset: u64, size: u64 },
+    #[error("File offset 0x{offset:x} of a read-only area in region {region} is not page aligned")]
+    MisalignedReadonlyFileOffset { region: u32, offset: u64 },
+    #[error("Region {0} cannot be mapped read-only")]
+    ReadonlyMmapUnsupported(u32),
+    #[error(
+        "Mmap area [0x{offset:x}, +0x{size:x}) of region {region} empty, overflowing or overlapping another one"
+    )]
+    InvalidMmapArea { region: u32, offset: u64, size: u64 },
     #[error(
         "Sparse mmap area [0x{offset:x}, +0x{size:x}) outside the 0x{region_size:x} byte region"
     )]
@@ -124,12 +239,26 @@ impl VfioUserPciDevice {
         })
     }
 
-    /// Map all of the MMIO regions and register the region I/O fds the server
-    /// offers for the ranges of `bars` that stay trapped.
+    /// Map all of the MMIO regions, with `requests` read-only, and register the
+    /// region I/O fds the server offers for the ranges of `bars` that stay
+    /// trapped.
     pub fn map_mmio_regions(
         &mut self,
+        requests: &[UserDeviceReadonlyMmapArea],
         bars: &[PciBarConfiguration],
     ) -> Result<(), VfioUserPciDeviceError> {
+        for request in requests {
+            if !self
+                .common
+                .bars
+                .iter()
+                .any(|bar| bar.index == request.region)
+            {
+                return Err(VfioUserPciDeviceError::ReadonlyMmapUnsupported(
+                    request.region,
+                ));
+            }
+        }
         for mmio_region in &mut self.common.bars {
             let (region_flags, region_size, file_offset, sparse_areas) = {
                 let client = self.client.lock().unwrap();
@@ -143,6 +272,16 @@ impl VfioUserPciDevice {
                     region.sparse_areas.clone(),
                 )
             };
+
+            let selected = requests.iter().any(|r| r.region == mmio_region.index);
+            let required = VFIO_REGION_INFO_FLAG_MMAP | VFIO_REGION_INFO_FLAG_READ;
+            if selected
+                && (region_flags & required != required || mmio_region.length < get_page_size())
+            {
+                return Err(VfioUserPciDeviceError::ReadonlyMmapUnsupported(
+                    mmio_region.index,
+                ));
+            }
 
             if region_flags & VFIO_REGION_INFO_FLAG_MMAP != 0 {
                 let mut prot = 0;
@@ -169,7 +308,7 @@ impl VfioUserPciDevice {
                 // MSI-X relocation can enlarge the guest BAR beyond the
                 // backend region. Both limits must constrain the mappings.
                 let mmap_limit = region_size.min(mmio_region.length);
-                for s in mmaps.iter() {
+                for s in mmap_sections(mmio_region.index, mmaps, requests)? {
                     // The area layout comes from the untrusted backend. Never
                     // mmap or create a memory slot outside either region.
                     if s.offset
@@ -188,12 +327,18 @@ impl VfioUserPciDevice {
                     })?;
                     let size = usize::try_from(s.size)
                         .map_err(|e| VfioUserPciDeviceError::Other(io::Error::other(e)))?;
+                    if s.readonly && !offset.is_multiple_of(get_page_size()) {
+                        return Err(VfioUserPciDeviceError::MisalignedReadonlyFileOffset {
+                            region: mmio_region.index,
+                            offset,
+                        });
+                    }
                     let mapping = GuestRegion::from_file(
                         vm_memory::FileOffset::from_arc(Arc::clone(file_offset.arc()), offset),
                         size,
                         find_alignment(size),
                         GuestAddress(mmio_region.start.0 + s.offset),
-                        prot,
+                        if s.readonly { libc::PROT_READ } else { prot },
                         Arc::clone(&self.vm),
                         Arc::clone(&self.memory_slot_allocator),
                     )
@@ -577,5 +722,92 @@ where
                 size,
                 source: e.into(),
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readonly_mmap_areas_keep_sparse_offsets() {
+        let page = get_page_size();
+        let sparse = vec![
+            vfio_region_sparse_mmap_area {
+                offset: 6 * page,
+                size: page,
+            },
+            vfio_region_sparse_mmap_area {
+                offset: page,
+                size: 3 * page,
+            },
+        ];
+        let range = |region, offset| UserDeviceReadonlyMmapArea {
+            region,
+            offset,
+            size: page,
+        };
+        let selected = [range(0, 6 * page), range(1, page), range(0, 2 * page)];
+        let sections = mmap_sections(0, sparse.clone(), &selected).unwrap();
+        let section = |i: u64, readonly| MmapSection {
+            offset: i * page,
+            size: page,
+            readonly,
+        };
+        assert_eq!(
+            sections,
+            [
+                section(1, false),
+                section(2, true),
+                section(3, false),
+                section(6, true)
+            ]
+        );
+        let unchanged = mmap_sections(2, sparse, &selected).unwrap();
+        assert_eq!(unchanged.len(), 2);
+        assert!(unchanged.iter().all(|s| !s.readonly));
+    }
+
+    #[test]
+    fn readonly_mmap_areas_reject_invalid_layouts() {
+        let page = get_page_size();
+        let area = |offset, size| vfio_region_sparse_mmap_area { offset, size };
+        let range = |offset, size| UserDeviceReadonlyMmapArea {
+            region: 0,
+            offset,
+            size,
+        };
+        let sparse = vec![area(0, 2 * page), area(3 * page, page)];
+        for ranges in [
+            vec![range(1, page)],
+            vec![range(0, page - 1)],
+            vec![range(0, 0)],
+            vec![range(2 * page, page)],
+            vec![range(page, 2 * page)],
+            vec![range(4 * page, page)],
+            vec![range(0, 2 * page), range(page, page)],
+            vec![range(page, u64::MAX)],
+        ] {
+            let e = mmap_sections(0, sparse.clone(), &ranges).unwrap_err();
+            let refused = ranges.last().unwrap();
+            assert!(
+                matches!(e, VfioUserPciDeviceError::InvalidReadonlyMmapArea { region: 0, offset, size }
+                    if (offset, size) == (refused.offset, refused.size)),
+                "{e:?}"
+            );
+        }
+        for areas in [
+            vec![area(0, 0)],
+            vec![area(0, 2 * page), area(page, page)],
+            vec![area(page, u64::MAX)],
+        ] {
+            let refused = *areas.last().unwrap();
+            let e = mmap_sections(0, areas, &[range(0, page)]).unwrap_err();
+            assert!(
+                matches!(e, VfioUserPciDeviceError::InvalidMmapArea { region: 0, offset, size }
+                    if (offset, size) == (refused.offset, refused.size)),
+                "{e:?}"
+            );
+        }
     }
 }

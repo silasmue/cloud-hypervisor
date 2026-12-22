@@ -938,6 +938,8 @@ impl ApplyLandlock for DeviceConfig {
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct UserDeviceConfig {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub x_readonly_mmap_areas: Vec<pci::UserDeviceReadonlyMmapArea>,
     #[serde(flatten)]
     pub pci_common: PciDeviceCommonConfig,
     pub socket: PathBuf,
